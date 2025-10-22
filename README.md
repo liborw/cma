@@ -1,29 +1,27 @@
-# CMA — Clear My Arch (v0.2)
+# CMA — Clear My Arch (v0.4)
 
-A TUI for Arch Linux to browse installed packages and mark them for uninstall.
+A clean, documented TUI for Arch Linux to browse installed packages and stage removals.
 
-## What’s new in v0.2
-- Selected row is highlighted with **background** and **auto-scrolls** to stay in view.
-- The **filter bar** lives at the top of the left panel:
-  `installed: 129 [s]elected: 1 [f]ilter: <query>`
-  - **`s`** toggles “show only marked”.
-  - **`f`** focuses the filter; typing updates the list live.
-- **Source trait** abstraction with a `pacman` backend; `libalpm` backend scaffold (feature-gated).
-- No heavy global graph build; reasons computed from each package’s `Required By` list and the pacman preview set.
+## Highlights
+- Startup progress logs to **stdout** (visible before the TUI opens).
+- Left panel: installed packages with **auto-scrolling** selection and subtle highlight.
+- Title bar with `installed`, `[s]elected`, `[f]ilter` (live typing).
+- Right panel: details for the highlighted package.
+- `?` opens a Help modal; footer is short to fit small terminals.
+- Real `pacman` backend: `-Qq`, `-Qi` for metadata, and `-R --print` for preview.
 
-## Build & Run
-
+## Build
 ```bash
 cargo build --release
-./target/release/cma           # browse + preview
-sudo -E ./target/release/cma   # actually remove
+./target/release/cma            # browse+preview (no root needed)
+sudo -E ./target/release/cma    # to actually remove
 ```
 
 ## Keys
-
-- Arrow keys, PgUp/PgDn, g/G — navigate
-- **s** — toggle show only selected
-- **f** — focus filter (type to update; Enter/Esc to finish)
-- **Space** — mark/unmark
-- **Enter** — confirm & run removal (uses pacman -R …)
+- ↑/↓ PgUp/PgDn g/G — navigate
+- **s** — toggle "show only selected"
+- **f** — focus the filter; type to update; Enter/Esc to exit
+- **Space** — mark/unmark for removal
+- **Enter** — confirm and run removal (suspends TUI for pacman)
+- **?** — toggle help
 - **q** — quit

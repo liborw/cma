@@ -1,13 +1,13 @@
+//! Binary entry: initializes and runs the app.
+
 mod exec;
 mod model;
 mod ui;
-
-mod app;
-use app::run;
+pub mod app;
 
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("cma crashed: {e:?}");
+    if let Err(e) = app::run() {
+        eprintln!("cma error: {e:?}");
         std::process::exit(1);
     }
 }
