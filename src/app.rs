@@ -2,50 +2,54 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent};
 use indexmap::IndexMap;
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{backend::CrosstermBackend, Terminal, widgets::ListState};
 
-use crate::exec::pacman::{list_installed, preview_remove, query_packages, run_remove};
-use crate::model::{Graph, InstallReason, Package, RemoveFlags, RemoveReason, reason_for};
+use crate::exec::source::Source;
+use crate::exec::source_pacman::PacmanSource;
+use crate::model::{Package, RemoveFlags, RemoveReason};
+
 use crate::ui::draw_ui;
 
 pub struct App {
+    pub source_name: String,
+    pub source: Box<dyn Source>,
+
     pub pkgs: IndexMap<String, Package>,
     pub names: Vec<String>,
     pub filtered_names: Vec<String>,
+
     pub selected: usize,
+    pub list_state: ListState,
     pub filter_input: String,
-    pub show_filter_input: bool,
+    pub focus_filter: bool,
+    pub show_only_marked: bool,
 
-    pub graph: Graph,
-
-    // Remove/marking
     pub marked: BTreeSet<String>,
     pub flags: RemoveFlags,
 
-    // Transient modal
-    pub show_transient_remove: bool,
     pub show_confirm: bool,
 
-    // Preview cache
     pub preview_removed: BTreeSet<String>,
-    pub preview_reason: HashMap<String, String>, // name -> short tag
+    pub preview_reason: HashMap<String, String>,
 }
 
 impl App {
     pub fn new() -> Self {
         Self {
+            source_name: "pacman".into(),
+            source: Box::new(PacmanSource),
             pkgs: IndexMap::new(),
             names: vec![],
             filtered_names: vec![],
             selected: 0,
+            list_state: ListState::default(),
             filter_input: String::new(),
-            show_filter_input: false,
-            graph: Graph::default(),
+            focus_filter: false,
+            show_only_marked: false,
             marked: BTreeSet::new(),
             flags: RemoveFlags { recursive: true, recurse_all: false, cascade: false, unneeded: false, nosave: false },
-            show_transient_remove: false,
             show_confirm: false,
             preview_removed: BTreeSet::new(),
             preview_reason: HashMap::new(),
@@ -53,12 +57,10 @@ impl App {
     }
 
     pub fn load(&mut self) -> Result<()> {
-        let names = list_installed().context("listing installed packages")?;
-        let pkgs = query_packages(&names).context("querying package details")?;
+        let names = self.source.list_installed().context("listing installed packages")?;
         self.names = names.clone();
         self.filtered_names = names;
-        self.pkgs = pkgs;
-        self.graph = Graph::from_packages(&self.pkgs);
+        self.pkgs = self.source.query_packages(&self.names).context("querying package details")?;
         Ok(())
     }
 
@@ -67,19 +69,17 @@ impl App {
     }
 
     pub fn rebuild_preview(&mut self) {
-        // Compute preview via pacman
         if self.marked.is_empty() {
             self.preview_removed.clear();
             self.preview_reason.clear();
             return;
         }
-        match preview_remove(&self.flags, &self.marked) {
+        match self.source.preview_remove(&self.flags, &self.marked) {
             Ok(list) => {
                 let set: BTreeSet<String> = list.into_iter().collect();
                 self.preview_reason.clear();
-                // Classify reasons
                 for name in &set {
-                    let r = reason_for(name, &self.flags, &self.marked, &set, &self.graph, &self.pkgs);
+                    let r = reason_for_local(name, &self.flags, &self.marked, &set, &self.pkgs);
                     let tag = match r {
                         RemoveReason::Target => "target",
                         RemoveReason::AutoDep { .. } => "auto-dep",
@@ -90,16 +90,13 @@ impl App {
                     };
                     self.preview_reason.insert(name.clone(), tag.to_string());
                 }
-                // Also mark blocked items (targets not in preview)
                 for t in &self.marked {
                     if !set.contains(t) {
-                        // Check if blocked or excluded by -u
-                        let deps = self.graph.rev.get(t).cloned().unwrap_or_default();
-                        let kept_dependents: Vec<_> = deps.into_iter().filter(|d| !set.contains(d)).collect();
-                        if !kept_dependents.is_empty() {
-                            self.preview_reason.insert(t.clone(), "blocked".into());
-                        } else if self.flags.unneeded {
-                            self.preview_reason.insert(t.clone(), "kept (needed)".into());
+                        if let Some(pkg) = self.pkgs.get(t) {
+                            let kept_blockers: Vec<_> = pkg.required_by.iter().filter(|d| !set.contains(*d)).collect();
+                            if !kept_blockers.is_empty() {
+                                self.preview_reason.insert(t.clone(), "blocked".into());
+                            }
                         }
                     }
                 }
@@ -114,9 +111,49 @@ impl App {
     }
 }
 
-// Event loop and TUI bootstrap
+fn reason_for_local(
+    pkg: &str,
+    flags: &RemoveFlags,
+    targets: &BTreeSet<String>,
+    removed_set: &BTreeSet<String>,
+    pkgs: &IndexMap<String, Package>,
+) -> RemoveReason {
+    use crate::model::{InstallReason, RemoveReason as R};
+
+    if targets.contains(pkg) {
+        if flags.unneeded {
+            if let Some(p) = pkgs.get(pkg) {
+                let blockers: Vec<_> = p.required_by.iter().filter(|d| !removed_set.contains(*d)).collect();
+                if blockers.is_empty() { return R::Unneeded; }
+            }
+        }
+        return R::Target;
+    }
+
+    if flags.cascade {
+        if let Some(p) = pkgs.get(pkg) {
+            let because_of: Vec<String> = p.required_by.iter().filter(|d| removed_set.contains(*d)).cloned().collect();
+            if !because_of.is_empty() { return R::Cascade { because_of }; }
+        }
+    }
+
+    if flags.recursive {
+        if let Some(p) = pkgs.get(pkg) {
+            let kept_dependents: Vec<_> = p.required_by.iter().filter(|d| !removed_set.contains(*d)).collect();
+            if kept_dependents.is_empty() {
+                let explicit = p.install_reason == InstallReason::Explicit;
+                if explicit && !flags.recurse_all { return R::ExplicitDep; }
+                let parents: Vec<String> = p.required_by.iter().filter(|d| removed_set.contains(*d)).cloned().collect();
+                return R::AutoDep { parents };
+            }
+        }
+    }
+
+    R::Target
+}
+
+// Event loop
 pub fn run() -> Result<()> {
-    // Setup terminal
     crossterm::terminal::enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     crossterm::execute!(stdout, crossterm::terminal::EnterAlternateScreen, crossterm::event::EnableMouseCapture)?;
@@ -126,7 +163,6 @@ pub fn run() -> Result<()> {
     let res = {
         let mut app = App::new();
         if let Err(e) = app.load() {
-            // Clean terminal before printing error
             crossterm::terminal::disable_raw_mode().ok();
             crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen, crossterm::event::DisableMouseCapture).ok();
             eprintln!("Failed to load packages: {e:?}");
@@ -163,24 +199,19 @@ pub fn run() -> Result<()> {
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> Result<bool> {
-    if key.code == KeyCode::Char('q') && !app.show_filter_input && !app.show_transient_remove && !app.show_confirm {
-        return Ok(true);
-    }
+    if key.code == KeyCode::Char('q') && !app.show_confirm { return Ok(true); }
 
     if app.show_confirm {
         match key.code {
-            KeyCode::Esc => {
-                app.show_confirm = false;
-            }
+            KeyCode::Esc => app.show_confirm = false,
             KeyCode::Enter => {
-                // Suspend TUI and run command
+                // Suspend TUI and run
                 crossterm::terminal::disable_raw_mode()?;
                 crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen, crossterm::event::DisableMouseCapture)?;
-                let code = run_remove(&app.flags, &app.marked)?;
-                // Restore TUI
+                let _code = app.source.run_remove(&app.flags, &app.marked)?;
+                // Restore
                 crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen, crossterm::event::EnableMouseCapture)?;
                 crossterm::terminal::enable_raw_mode()?;
-                // Reload data after removal
                 app.load().ok();
                 app.rebuild_preview();
                 app.show_confirm = false;
@@ -190,65 +221,33 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         return Ok(false);
     }
 
-    if app.show_filter_input {
+    if app.focus_filter {
         match key.code {
-            KeyCode::Esc => {
-                app.show_filter_input = false;
-                app.filter_input.clear();
-            }
-            KeyCode::Enter => {
-                apply_filter(app);
-                app.show_filter_input = false;
-            }
-            KeyCode::Backspace => { app.filter_input.pop(); }
-            KeyCode::Char(ch) => {
-                app.filter_input.push(ch);
-            }
-            _ => {}
-        }
-        return Ok(false);
-    }
-
-    if app.show_transient_remove {
-        match key.code {
-            KeyCode::Char('s') => { app.flags.recursive = !app.flags.recursive; if !app.flags.recursive { app.flags.recurse_all = false; } app.rebuild_preview(); }
-            KeyCode::Char('S') => { app.flags.recursive = true; app.flags.recurse_all = !app.flags.recurse_all; app.rebuild_preview(); }
-            KeyCode::Char('c') => { app.flags.cascade = !app.flags.cascade; app.rebuild_preview(); }
-            KeyCode::Char('u') => { app.flags.unneeded = !app.flags.unneeded; app.rebuild_preview(); }
-            KeyCode::Char('n') => { app.flags.nosave = !app.flags.nosave; /* no preview impact */ }
-            KeyCode::Enter => {
-                app.show_confirm = true;
-            }
-            KeyCode::Esc => {
-                app.show_transient_remove = false;
-            }
+            KeyCode::Esc | KeyCode::Enter => { app.focus_filter = false; }
+            KeyCode::Backspace => { app.filter_input.pop(); apply_filter(app); }
+            KeyCode::Char(ch) => { app.filter_input.push(ch); apply_filter(app); }
             _ => {}
         }
         return Ok(false);
     }
 
     match key.code {
-        KeyCode::Up => if app.selected > 0 { app.selected -= 1; },
-        KeyCode::Down => if app.selected + 1 < app.filtered_names.len() { app.selected += 1; },
-        KeyCode::PageUp => {
-            if app.selected >= 10 { app.selected -= 10; } else { app.selected = 0; }
-        }
-        KeyCode::PageDown => {
-            app.selected = (app.selected + 10).min(app.filtered_names.len().saturating_sub(1));
-        }
-        KeyCode::Char('g') => { app.selected = 0; }
-        KeyCode::Char('G') => { if !app.filtered_names.is_empty() { app.selected = app.filtered_names.len() - 1; } }
-        KeyCode::Char('/') => { app.show_filter_input = true; }
-        KeyCode::Char('d') => {
-            app.show_transient_remove = true;
-            app.rebuild_preview();
-        }
+        KeyCode::Char('s') => { app.show_only_marked = !app.show_only_marked; apply_filter(app); }
+        KeyCode::Char('f') => { app.focus_filter = true; }
         KeyCode::Char(' ') => {
             if let Some(name) = app.filtered_names.get(app.selected).cloned() {
                 if app.marked.contains(&name) { app.marked.remove(&name); } else { app.marked.insert(name); }
                 app.rebuild_preview();
+                if app.show_only_marked { apply_filter(app); }
             }
         }
+        KeyCode::Enter => { app.rebuild_preview(); app.show_confirm = true; }
+        KeyCode::Up => if app.selected > 0 { app.selected -= 1; },
+        KeyCode::Down => if app.selected + 1 < app.filtered_names.len() { app.selected += 1; },
+        KeyCode::PageUp => { if app.selected >= 10 { app.selected -= 10; } else { app.selected = 0; } }
+        KeyCode::PageDown => { app.selected = (app.selected + 10).min(app.filtered_names.len().saturating_sub(1)); }
+        KeyCode::Char('g') => { app.selected = 0; }
+        KeyCode::Char('G') => { if !app.filtered_names.is_empty() { app.selected = app.filtered_names.len() - 1; } }
         _ => {}
     }
     Ok(false)
@@ -256,21 +255,17 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<bool> {
 
 fn apply_filter(app: &mut App) {
     let q = app.filter_input.to_lowercase();
-    if q.trim().is_empty() {
-        app.filtered_names = app.names.clone();
-        app.selected = 0;
-        return;
+    let mut out: Vec<String> = Vec::new();
+    for n in &app.names {
+        if app.show_only_marked && !app.marked.contains(n) { continue; }
+        if q.is_empty() {
+            out.push(n.clone());
+        } else if n.to_lowercase().contains(&q) {
+            out.push(n.clone());
+        } else if let Some(p) = app.pkgs.get(n) {
+            if p.description.to_lowercase().contains(&q) { out.push(n.clone()); }
+        }
     }
-    app.filtered_names = app.names
-        .iter()
-        .filter(|n| {
-            if n.to_lowercase().contains(&q) { return true; }
-            if let Some(p) = app.pkgs.get(*n) {
-                return p.description.to_lowercase().contains(&q);
-            }
-            false
-        })
-        .cloned()
-        .collect();
+    app.filtered_names = out;
     if app.selected >= app.filtered_names.len() { app.selected = app.filtered_names.len().saturating_sub(1); }
 }
